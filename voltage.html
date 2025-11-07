@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Arduino Voltage Gauge (Web Serial)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; margin: 18px; color:#111; background:#f7f8fa; }
+    h1 { font-size:1.2rem; margin: 0 0 10px; }
+    p { margin:6px 0 14px; color:#333; }
+    #controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+    button { padding:8px 12px; border-radius:8px; border: none; cursor:pointer; background:#2563eb; color:white; font-weight:600; }
+    button.secondary { background:#6b7280; }
+    label { font-size:0.9rem; }
+    input[type="number"] { width:90px; padding:6px; border-radius:6px; border:1px solid #d1d5db; }
+    #status { font-size:0.9rem; color:#374151; margin-left:6px; }
+    #gaugeWrap { display:flex; gap:18px; align-items:center; flex-wrap:wrap; }
+    canvas { background: white; border-radius:8px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+    #reading { font-size:1.1rem; min-width:160px; padding:10px; border-radius:8px; background:white; box-shadow: 0 2px 6px rgba(0,0,0,0.06); text-align:center; }
+    #log { margin-top:12px; max-height:140px; overflow:auto; background:#fff; padding:8px; border-radius:8px; border:1px solid #e5e7eb; font-family:monospace; font-size:0.9rem; }
+    footer { margin-top:16px; font-size:0.85rem; color:#6b7280; }
+  </style>
+</head>
+<body>
+  <h1>Arduino Voltage Gauge (Web Serial)</h1>
+  <p>
+    Open this page, click <strong>Connect</strong>, choose your Arduino serial port, then the gauge will show voltage readings from the Serial Monitor.
+    The page expects the Arduino to send voltage values in plain text lines (for example: <code>Voltage: 9.98 V</code> or just <code>9.98</code>).
+  </p>
+
+  <div id="controls">
+    <button id="connectBtn">Connect</button>
+    <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+    <label>Baud:
+      <input id="baud" type="number" value="9600" min="300" step="1" />
+    </label>
+    <label>Gauge max (V):
+      <input id="gaugeMax" type="number" value="30" min="1" step="1" />
+    </label>
+    <span id="status">Not connected</span>
+  </div>
+
+  <div id="gaugeWrap">
+    <canvas id="gauge" width="420" height="240"></canvas>
+    <div id="reading">
+      <div style="font-size:0.85rem; color:#6b7280">Voltage</div>
+      <div id="valueDisplay" style="font-size:2rem; font-weight:700; margin-top:6px;">-- V</div>
+      <div id="rawDisplay" style="font-size:0.85rem; color:#4b5563; margin-top:6px;">Raw: --</div>
+    </div>
+  </div>
+
+  <div id="log" aria-live="polite"></div>
+
+  <footer>
+    Notes: This uses the Web Serial API — supported in Chromium-based browsers (Chrome, Edge). The page must be served over HTTPS (GitHub Pages is fine). You will be prompted to allow access to the USB serial device.
+  </footer>
+
+<script>
+(() => {
+  const connectBtn = document.getElementById('connectBtn');
+  const disconnectBtn = document.getElementById('disconnectBtn');
+  const baudInput = document.getElementById('baud');
+  const statusEl = document.getElementById('status');
+  const logEl = document.getElementById('log');
+  const gaugeMaxInput = document.getElementById('gaugeMax');
+  const valueDisplay = document.getElementById('valueDisplay');
+  const rawDisplay = document.getElementById('rawDisplay');
+
+  let port = null;
+  let reader = null;
+  let keepReading = false;
+  let lastVoltage = NaN;
+  let lastRawText = "";
+
+  // Parse voltage from a text line.
+  // Accepts patterns like: "Voltage: 9.98 V", "9.98", "V:9.98V", "Raw ADC: 205 | Voltage: 9.98 V"
+  function parseVoltage(line) {
+    if (!line) return null;
+    // Try to find a number followed by optional space and optional 'V'
+    // But prefer the number that is labelled 'Voltage' if present
+    const lower = line.toLowerCase();
+    const voltLabelMatch = lower.match(/voltage[^0-9\-+]*([\-+]?\d*\.?\d+([eE][\-+]?\d+)?)/);
+    if (voltLabelMatch) return parseFloat(voltLabelMatch[1]);
+
+    // Generic number with optional 'v'
+    const genericMatch = line.match(/([\-+]?\d*\.?\d+([eE][\-+]?\d+)?)[\s]*v\b/);
+    if (genericMatch) return parseFloat(genericMatch[1]);
+
+    // If none of the above, find any number on the line (but only if reasonable)
+    const numMatch = line.match(/([\-+]?\d*\.?\d+([eE][\-+]?\d+)?)/);
+    if (numMatch) return parseFloat(numMatch[1]);
+
+    return null;
+  }
+
+  // Logging helper
+  function pushLog(t) {
+    const time = new Date().toLocaleTimeString();
+    logEl.innerText = `${time} - ${t}\n` + logEl.innerText;
+  }
+
+  // Gauge drawing
+  const canvas = document.getElementById('gauge');
+  const ctx = canvas.getContext('2d');
+
+  function drawGauge(value, maxV) {
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0,0,w,h);
+
+    const cx = w/2, cy = h*0.78;
+    const radius = Math.min(w*0.36, h*0.62);
+
+    // background arc
+    ctx.lineWidth = 18;
+    ctx.lineCap = 'round';
+    const startAngle = Math.PI * 1.1; // left-down
+    const endAngle = Math.PI * -0.1;  // right-down
+
+    // background
+    ctx.beginPath();
+    ctx.strokeStyle = '#e6e9ee';
+    ctx.arc(cx, cy, radius, startAngle, endAngle, false);
+    ctx.stroke();
+
+    // colored arc according to value
+    const t = Math.max(0, Math.min(1, value / maxV));
+    const arcEnd = startAngle + (endAngle - startAngle) * t;
+
+    // gradient color
+    const grad = ctx.createLinearGradient(cx-radius, cy, cx+radius, cy);
+    grad.addColorStop(0, '#16a34a'); // green
+    grad.addColorStop(0.6, '#f59e0b'); // amber
+    grad.addColorStop(1, '#ef4444'); // red
+
+    ctx.beginPath();
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = 18;
+    ctx.arc(cx, cy, radius, startAngle, arcEnd, false);
+    ctx.stroke();
+
+    // ticks
+    const ticks = 10;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#cbd5e1';
+    for (let i=0;i<=ticks;i++){
+      const a = startAngle + (endAngle - startAngle)*(i/ticks);
+      const x1 = cx + Math.cos(a)*(radius - 6);
+      const y1 = cy + Math.sin(a)*(radius - 6);
+      const x2 = cx + Math.cos(a)*(radius + 10);
+      const y2 = cy + Math.sin(a)*(radius + 10);
+      ctx.beginPath();
+      ctx.moveTo(x1,y1);
+      ctx.lineTo(x2,y2);
+      ctx.stroke();
+    }
+
+    // needle
+    const needleAngle = startAngle + (endAngle - startAngle) * (Math.max(0, Math.min(1, value/maxV)));
+    const needleLen = radius - 26;
+    const nx = cx + Math.cos(needleAngle) * needleLen;
+    const ny = cy + Math.sin(needleAngle) * needleLen;
+    // base circle
+    ctx.beginPath();
+    ctx.fillStyle = '#111827';
+    ctx.arc(cx, cy, 8, 0, Math.PI*2);
+    ctx.fill();
+
+    // needle
+    ctx.beginPath();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#111827';
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(nx, ny);
+    ctx.stroke();
+
+    // center text: min & max
+    ctx.fillStyle = '#374151';
+    ctx.font = '14px system-ui, Arial';
+    ctx.textAlign = 'left';
+    ctx.fillText('0', cx - radius + 6, cy + 40);
+    ctx.textAlign = 'right';
+    ctx.fillText(String(maxV), cx + radius - 6, cy + 40);
+
+    // big numeric (drawn in the reading box separately)
+  }
+
+  // animate gauge smoothly
+  let animValue = 0;
+  function animateTo(newVal) {
+    const maxV = parseFloat(gaugeMaxInput.value) || 30;
+    const start = animValue;
+    const end = isFinite(newVal) ? newVal : 0;
+    const duration = 300;
+    const t0 = performance.now();
+    function step(t) {
+      const tt = Math.min(1, (t - t0)/duration);
+      const eased = tt<0.5 ? 2*tt*tt : -1 + (4-2*tt)*tt; // ease curve
+      animValue = start + (end - start)*eased;
+      drawGauge(animValue, maxV);
+      if (tt < 1) requestAnimationFrame(step);
+      else animValue = end;
+    }
+    requestAnimationFrame(step);
+  }
+
+  // Web Serial reading
+  async function connect() {
+    if (!('serial' in navigator)) {
+      alert('Web Serial API not supported in this browser. Use Chrome/Edge (desktop).');
+      return;
+    }
+    try {
+      // show port chooser
+      port = await navigator.serial.requestPort();
+      const baud = parseInt(baudInput.value) || 9600;
+      await port.open({ baudRate: baud, parity: "none" });
+      statusEl.innerText = `Connected @ ${baud} baud`;
+      connectBtn.disabled = true;
+      disconnectBtn.disabled = false;
+      pushLog('Port opened');
+
+      // readable stream
+      const decoder = new TextDecoderStream();
+      const inputDone = port.readable.pipeTo(decoder.writable);
+      reader = decoder.readable
+        .pipeThrough(new TransformStream(new LineBreakTransformer()))
+        .getReader();
+
+      keepReading = true;
+      while (keepReading) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          const line = value.trim();
+          lastRawText = line;
+          // parse voltage
+          const v = parseVoltage(line);
+          if (v !== null && !isNaN(v)) {
+            lastVoltage = v;
+            valueDisplay.innerText = `${v.toFixed(3)} V`;
+            rawDisplay.innerText = `Raw: ${line}`;
+            animateTo(v);
+          } else {
+            // if can't parse number, still show raw
+            rawDisplay.innerText = `Raw: ${line}`;
+          }
+          pushLog(line);
+        }
+      }
+
+      // close
+      await reader.cancel();
+      await inputDone.catch(()=>{});
+    } catch (err) {
+      console.error('Serial error', err);
+      pushLog('Error: ' + String(err));
+      statusEl.innerText = 'Error';
+    }
+  }
+
+  async function disconnect() {
+    keepReading = false;
+    if (reader) {
+      try { await reader.cancel(); } catch(e) {}
+      reader = null;
+    }
+    if (port) {
+      try { await port.close(); } catch(e) {}
+      port = null;
+    }
+    connectBtn.disabled = false;
+    disconnectBtn.disabled = true;
+    statusEl.innerText = 'Disconnected';
+    pushLog('Port closed');
+  }
+
+  connectBtn.addEventListener('click', async () => {
+    await connect();
+  });
+  disconnectBtn.addEventListener('click', async () => {
+    await disconnect();
+  });
+
+  // helper to keep lines separated
+  class LineBreakTransformer {
+    constructor() {
+      this.container = '';
+    }
+    transform(chunk, controller) {
+      this.container += chunk;
+      const lines = this.container.split(/\r\n|\n/);
+      this.container = lines.pop();
+      for (const line of lines) {
+        controller.enqueue(line);
+      }
+    }
+    flush(controller) {
+      controller.enqueue(this.container);
+    }
+  }
+
+  // initial draw
+  drawGauge(0, parseFloat(gaugeMaxInput.value) || 30);
+
+  // update gauge max live
+  gaugeMaxInput.addEventListener('change', () => {
+    const maxV = parseFloat(gaugeMaxInput.value) || 30;
+    drawGauge(lastVoltage || 0, maxV);
+  });
+
+  // allow pressing Enter on baud to connect
+  baudInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') connectBtn.click();
+  });
+})();
+</script>
+</body>
+</html>
